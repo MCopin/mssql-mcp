@@ -14,6 +14,8 @@ On top of that, three defences apply in read-only mode (the default):
 2. Every query runs inside a transaction that is always rolled back, so a statement that slips past the parser still cannot persist a change.
 3. Rows are streamed and the query is cancelled once `maxRows` is reached, so an unbounded `SELECT` cannot exhaust memory.
 
+Independently of the read-only mode, every tool call runs under a wall-clock deadline (30 s by default). When it expires the query is cancelled on the server and the call returns `Query timed out after N s and was cancelled`, so the caller can narrow the query instead of waiting. The deadline is enforced by this server rather than by the driver, whose own timer stops at the first response packet and therefore never interrupts a query that starts returning rows and then stalls.
+
 Set `MSSQL_MCP_READONLY=false` to lift 1 and 2.
 
 ## Configuration
@@ -39,7 +41,8 @@ Server options:
 | --- | --- | --- |
 | `MSSQL_MCP_ENV_FILE` | `.env` next to `index.js` | Alternate .env location |
 | `MSSQL_MCP_READONLY` | `true` | `false` to allow INSERT/UPDATE/DELETE/EXEC |
-| `MSSQL_MCP_REQUEST_TIMEOUT_MS` | `30000` | Query timeout |
+| `MSSQL_MCP_REQUEST_TIMEOUT_MS` | `30000` | Default query timeout, applied to every tool |
+| `MSSQL_MCP_MAX_REQUEST_TIMEOUT_MS` | `300000` | Ceiling for the per-call `timeoutSeconds` of `read_data` |
 | `MSSQL_MCP_ALLOWED_DATABASES` | unset | Comma-separated allowlist; also filters `list_databases` |
 | `MSSQL_MCP_MAX_POOLS` | `8` | Connection pools kept open; the least recently used one is closed to make room |
 
@@ -49,7 +52,7 @@ Without `MSSQL_MCP_ALLOWED_DATABASES`, every database the login can reach is que
 
 ## Exposed tools
 
-- `read_data` — ad hoc T-SQL query, `maxRows` defaults to 100, capped at 1000, optional `database` param
+- `read_data` — ad hoc T-SQL query, `maxRows` defaults to 100, capped at 1000, optional `database` param, optional `timeoutSeconds` (default 30, capped at 300)
 - `list_objects` — tables/views/procs/functions, LIKE filter (e.g. `%ORDER%`)
 - `describe_object` — columns + parameters (e.g. `dbo.GetOrderTotals`)
 - `get_definition` — T-SQL source of a view/proc/function via `OBJECT_DEFINITION`
@@ -70,7 +73,7 @@ claude mcp add --scope local mssql-rw --env MSSQL_MCP_READONLY=false -- node /pa
 ## Tests
 
 ```bash
-pnpm test          # offline: read-only guard regression suite
+pnpm test          # offline: read-only guard, redaction and query deadline
 pnpm smoke         # end-to-end, needs a reachable database
 ```
 

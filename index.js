@@ -13,6 +13,7 @@ import {
   redactSecrets,
   warnAboutInsecureTransport,
 } from './config.js'
+import { withDeadline } from './deadline.js'
 import { assertReadOnly } from './readonly.js'
 
 let config
@@ -30,6 +31,15 @@ const REQUEST_TIMEOUT_MS = parsePositiveInt(
   process.env.MSSQL_MCP_REQUEST_TIMEOUT_MS,
   30000,
 )
+// Ceiling for the per-call timeoutSeconds of read_data. Never below the default.
+const MAX_REQUEST_TIMEOUT_MS = Math.max(
+  REQUEST_TIMEOUT_MS,
+  parsePositiveInt(process.env.MSSQL_MCP_MAX_REQUEST_TIMEOUT_MS, 300000),
+)
+const MAX_TIMEOUT_SECONDS = Math.floor(MAX_REQUEST_TIMEOUT_MS / 1000)
+const TIMEOUT_HINT_READ_DATA =
+  'Narrow the query (add filters or TOP, avoid aggregating or self-joining ' +
+  `a whole view) or raise timeoutSeconds (max ${MAX_TIMEOUT_SECONDS}).`
 const MAX_POOLS = parsePositiveInt(process.env.MSSQL_MCP_MAX_POOLS, 8)
 
 /** database name -> { entry: ConnectionPool | Promise<ConnectionPool>, lastUsed } */
@@ -89,7 +99,9 @@ async function getPool(database) {
     database: db,
     user: config.user,
     password: config.password,
-    requestTimeout: REQUEST_TIMEOUT_MS,
+    // Deadlines are enforced per call by withDeadline. The driver timeout is
+    // only a backstop, set above the ceiling so it never fires first.
+    requestTimeout: MAX_REQUEST_TIMEOUT_MS + 5000,
     connectionTimeout: 15000,
     pool: { max: 5, min: 0, idleTimeoutMillis: 30000 },
     options: connectionOptions(config),
@@ -160,15 +172,17 @@ function streamRows(request, query, maxRows) {
  * In read-only mode every query runs inside a transaction that is always rolled
  * back, so a statement that slips past assertReadOnly still cannot persist.
  */
-async function runUserQuery(pool, query, maxRows) {
+async function runUserQuery(pool, query, maxRows, deadline) {
   if (!READONLY) {
-    return streamRows(pool.request(), query, maxRows)
+    return streamRows(deadline.track(pool.request()), query, maxRows)
   }
 
   const transaction = new sql.Transaction(pool)
   await transaction.begin()
   try {
-    return await streamRows(new sql.Request(transaction), query, maxRows)
+    deadline.assertActive()
+    const request = deadline.track(new sql.Request(transaction))
+    return await streamRows(request, query, maxRows)
   } finally {
     try {
       await transaction.rollback()
@@ -176,6 +190,16 @@ async function runUserQuery(pool, query, maxRows) {
       // The server aborts the transaction itself on some errors; nothing to undo.
     }
   }
+}
+
+/**
+ * Catalog lookups behind the metadata tools: same deadline as user queries,
+ * at the default duration, so a blocked or slow catalog read cannot hang a call.
+ */
+function runCatalogQuery(request, query) {
+  return withDeadline(REQUEST_TIMEOUT_MS, (deadline) =>
+    deadline.track(request).query(query),
+  )
 }
 
 function formatResult(recordset, maxRows) {
@@ -216,7 +240,8 @@ server.registerTool(
       (READONLY
         ? 'Read-only mode: a single SELECT/WITH statement is accepted, and it runs in a transaction that is always rolled back.'
         : 'Write mode: any statement is accepted.') +
-      ' Table-valued functions can be queried with SELECT * FROM schema.F_NAME(args).',
+      ' Table-valued functions can be queried with SELECT * FROM schema.F_NAME(args).' +
+      ` A query still running after ${REQUEST_TIMEOUT_MS / 1000} s is cancelled and reported as timed out; adjust with timeoutSeconds.`,
     inputSchema: {
       query: z.string().describe('T-SQL query to execute'),
       database: databaseParam,
@@ -227,13 +252,31 @@ server.registerTool(
         .max(MAX_ROWS_HARD_CAP)
         .optional()
         .describe(`Maximum rows returned (default ${DEFAULT_MAX_ROWS})`),
+      timeoutSeconds: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_TIMEOUT_SECONDS)
+        .optional()
+        .describe(
+          `Seconds before the query is cancelled (default ${REQUEST_TIMEOUT_MS / 1000}, max ${MAX_TIMEOUT_SECONDS})`,
+        ),
     },
   },
-  async ({ query, database, maxRows }) => {
+  async ({ query, database, maxRows, timeoutSeconds }) => {
     try {
       assertReadOnly(query)
-      const pool = await getPool(database)
-      return ok(await runUserQuery(pool, query, maxRows ?? DEFAULT_MAX_ROWS))
+      const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : REQUEST_TIMEOUT_MS
+      const rows = await withDeadline(
+        timeoutMs,
+        async (deadline) => {
+          const pool = await getPool(database)
+          deadline.assertActive()
+          return runUserQuery(pool, query, maxRows ?? DEFAULT_MAX_ROWS, deadline)
+        },
+        TIMEOUT_HINT_READ_DATA,
+      )
+      return ok(rows)
     } catch (err) {
       return fail(err)
     }
@@ -266,8 +309,7 @@ server.registerTool(
       function: ['FN', 'IF', 'TF'],
     }
     try {
-      const pool = await getPool(database)
-      const request = pool.request()
+      const request = (await getPool(database)).request()
       let query = `
         SELECT s.name AS [schema], o.name, o.type_desc AS type
         FROM sys.objects o
@@ -282,7 +324,7 @@ server.registerTool(
         query += ' AND o.name LIKE @pattern'
       }
       query += ' ORDER BY s.name, o.name'
-      const result = await request.query(query)
+      const result = await runCatalogQuery(request, query)
       return ok(formatResult(result.recordset, MAX_ROWS_HARD_CAP))
     } catch (err) {
       return fail(err)
@@ -303,10 +345,9 @@ server.registerTool(
   },
   async ({ name, database }) => {
     try {
-      const pool = await getPool(database)
-      const request = pool.request()
+      const request = (await getPool(database)).request()
       request.input('name', sql.NVarChar, name)
-      const result = await request.query(`
+      const result = await runCatalogQuery(request, `
         DECLARE @id int = OBJECT_ID(@name)
         SELECT c.name, t.name AS type, c.max_length, c.precision, c.scale, c.is_nullable
         FROM sys.columns c
@@ -342,10 +383,10 @@ server.registerTool(
   },
   async ({ name, database }) => {
     try {
-      const pool = await getPool(database)
-      const request = pool.request()
+      const request = (await getPool(database)).request()
       request.input('name', sql.NVarChar, name)
-      const result = await request.query(
+      const result = await runCatalogQuery(
+        request,
         'SELECT OBJECT_DEFINITION(OBJECT_ID(@name)) AS definition',
       )
       const definition = result.recordset[0]?.definition
@@ -370,10 +411,10 @@ server.registerTool(
   },
   async () => {
     try {
-      const pool = await getPool()
-      const result = await pool
-        .request()
-        .query('SELECT name, state_desc FROM sys.databases ORDER BY name')
+      const result = await runCatalogQuery(
+        (await getPool()).request(),
+        'SELECT name, state_desc FROM sys.databases ORDER BY name',
+      )
       const rows =
         config.allowedDatabases.length > 0
           ? result.recordset.filter((row) =>
